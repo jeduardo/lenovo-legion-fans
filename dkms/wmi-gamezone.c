@@ -10,7 +10,9 @@
 
 #include <linux/acpi.h>
 #include <linux/dmi.h>
+#include <linux/err.h>
 #include <linux/export.h>
+#include <linux/hwmon.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/notifier.h>
@@ -25,6 +27,10 @@
 
 #define LENOVO_GAMEZONE_GUID "887B54E3-DDDC-4B2C-8B88-68A26A8835D0"
 
+#define LWMI_GZ_METHOD_ID_FAN1_RPM 8
+#define LWMI_GZ_METHOD_ID_FAN2_RPM 9
+#define LWMI_GZ_METHOD_ID_FAN_COOLING_SUP 12
+#define LWMI_GZ_METHOD_ID_FAN_COOLING_SET 13
 #define LWMI_GZ_METHOD_ID_SMARTFAN_SUP 43
 #define LWMI_GZ_METHOD_ID_SMARTFAN_SET 44
 #define LWMI_GZ_METHOD_ID_SMARTFAN_GET 45
@@ -352,10 +358,143 @@ static const struct platform_profile_ops lwmi_gz_platform_profile_ops = {
 	.profile_set = lwmi_gz_profile_set,
 };
 
+static bool lwmi_gz_has_legacy_fans(void)
+{
+	return dmi_match(DMI_SYS_VENDOR, "LENOVO") &&
+	       dmi_match(DMI_PRODUCT_NAME, "80VR") &&
+	       dmi_match(DMI_PRODUCT_VERSION, "Lenovo Y720-15IKB") &&
+	       dmi_match(DMI_BIOS_VERSION, "4GCN38WW");
+}
+
+struct lwmi_gz_legacy_fans {
+	struct wmi_device *wdev;
+	bool cooling_supported;
+};
+
+static umode_t lwmi_gz_fan_visible(const void *drvdata,
+				  enum hwmon_sensor_types type, u32 attr,
+				  int channel)
+{
+	const struct lwmi_gz_legacy_fans *fans = drvdata;
+
+	if (type == hwmon_fan && attr == hwmon_fan_input)
+		return 0444;
+
+	if (type == hwmon_pwm && attr == hwmon_pwm_enable && channel == 0 &&
+	    fans->cooling_supported)
+		return 0200;
+
+	return 0;
+}
+
+static int lwmi_gz_fan_read(struct device *dev, enum hwmon_sensor_types type,
+			   u32 attr, int channel, long *value)
+{
+	struct lwmi_gz_legacy_fans *fans = dev_get_drvdata(dev);
+	u32 rpm, method;
+	int ret;
+
+	if (type != hwmon_fan || attr != hwmon_fan_input)
+		return -EOPNOTSUPP;
+
+	switch (channel) {
+	case 0:
+		method = LWMI_GZ_METHOD_ID_FAN1_RPM;
+		break;
+	case 1:
+		method = LWMI_GZ_METHOD_ID_FAN2_RPM;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	ret = lwmi_dev_evaluate_int(fans->wdev, 0, method, NULL, 0, &rpm);
+	if (ret)
+		return ret;
+
+	*value = rpm;
+	return 0;
+}
+
+static int lwmi_gz_fan_write(struct device *dev, enum hwmon_sensor_types type,
+			    u32 attr, int channel, long value)
+{
+	struct lwmi_gz_legacy_fans *fans = dev_get_drvdata(dev);
+	u32 enabled, reply;
+	__le32 arg;
+	int ret;
+
+	if (type != hwmon_pwm || attr != hwmon_pwm_enable || channel != 0 ||
+	    !fans->cooling_supported)
+		return -EOPNOTSUPP;
+
+	switch (value) {
+	case 0:
+		enabled = 1;
+		break;
+	case 2:
+		enabled = 0;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	arg = cpu_to_le32(enabled);
+	ret = lwmi_dev_evaluate_int(fans->wdev, 0,
+				   LWMI_GZ_METHOD_ID_FAN_COOLING_SET,
+				   (u8 *)&arg, sizeof(arg), &reply);
+	if (ret)
+		return ret;
+
+	return reply == enabled ? 0 : -EIO;
+}
+
+static const struct hwmon_ops lwmi_gz_fan_ops = {
+	.is_visible = lwmi_gz_fan_visible,
+	.read = lwmi_gz_fan_read,
+	.write = lwmi_gz_fan_write,
+};
+
+static const struct hwmon_channel_info * const lwmi_gz_fan_channels[] = {
+	HWMON_CHANNEL_INFO(fan, HWMON_F_INPUT, HWMON_F_INPUT),
+	HWMON_CHANNEL_INFO(pwm, HWMON_PWM_ENABLE),
+	NULL,
+};
+
+static const struct hwmon_chip_info lwmi_gz_fan_info = {
+	.ops = &lwmi_gz_fan_ops,
+	.info = lwmi_gz_fan_channels,
+};
+
+static int lwmi_gz_legacy_fan_probe(struct wmi_device *wdev)
+{
+	struct device *dev = &wdev->dev;
+	struct lwmi_gz_legacy_fans *fans;
+	struct device *hwmon;
+	u32 supported;
+	int ret;
+
+	fans = devm_kzalloc(dev, sizeof(*fans), GFP_KERNEL);
+	if (!fans)
+		return -ENOMEM;
+
+	fans->wdev = wdev;
+	ret = lwmi_dev_evaluate_int(wdev, 0, LWMI_GZ_METHOD_ID_FAN_COOLING_SUP,
+				   NULL, 0, &supported);
+	fans->cooling_supported = !ret && supported == 1;
+
+	hwmon = devm_hwmon_device_register_with_info(dev, "lenovo_gamezone", fans,
+						   &lwmi_gz_fan_info, NULL);
+	return PTR_ERR_OR_ZERO(hwmon);
+}
+
 static int lwmi_gz_probe(struct wmi_device *wdev, const void *context)
 {
 	struct lwmi_gz_priv *priv;
 	int ret;
+
+	if (IS_REACHABLE(CONFIG_HWMON) && lwmi_gz_has_legacy_fans())
+		return lwmi_gz_legacy_fan_probe(wdev);
 
 	priv = devm_kzalloc(&wdev->dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)

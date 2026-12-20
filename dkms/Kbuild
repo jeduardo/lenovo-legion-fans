@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+ifneq ($(CONFIG_LENOVO_WMI_GAMEZONE),m)
+$(error The kernel must set CONFIG_LENOVO_WMI_GAMEZONE=m)
+endif
+
+obj-m := lenovo-wmi-gamezone.o
+lenovo-wmi-gamezone-y := wmi-gamezone.o
